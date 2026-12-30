@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>手機流量消耗器</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;background:#06181d;color:#eaf7f4;font:16px/1.4 system-ui,"Noto Sans TC",sans-serif;font-variant-numeric:tabular-nums}
+#tank{position:fixed;left:0;right:0;bottom:0;height:0;background:#0d4a47;border-top:3px solid #5ee6c8;transition:height .3s}
+main{position:relative;display:flex;flex-direction:column;gap:12px;height:100dvh;max-width:520px;margin:auto;padding:calc(10px + env(safe-area-inset-top)) 16px calc(14px + env(safe-area-inset-bottom))}
+button,input{font:inherit;color:inherit;border:1px solid #2c5a63;border-radius:16px;background:#102e35;min-height:52px;touch-action:manipulation}
+button.on,#go{background:#5ee6c8;color:#04211c;font-weight:700}
+button:disabled{opacity:.4}
+header{display:flex;justify-content:space-between;align-items:center;font-size:13px}
+header button{min-height:40px;padding:0 12px}
+#mid{flex:1;min-height:0;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+#used{font-size:min(19vw,11vh);font-weight:800;line-height:1.05}
+#speed{font-size:24px;margin-top:8px}
+#msg{min-height:40px;font-size:14px;text-align:center}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+select{width:100%;min-height:48px;padding:0 10px;font:inherit;color:inherit;background:#102e35;border:1px solid #2c5a63;border-radius:16px}
+input{width:100%;padding:0 12px;font-size:16px}
+#go{min-height:76px;font-size:22px;border-radius:24px}
+dialog{margin:auto;width:92%;max-width:460px;max-height:85dvh;background:#102e35;color:#eaf7f4;border:0;border-radius:20px;padding:18px}
+dialog::backdrop{background:#000b}
+dialog>*{margin-bottom:12px}
+dialog button{width:100%;min-height:46px}
+table{width:100%;border-collapse:collapse}td{padding:6px 0;border-bottom:1px solid #2c5a63}td+td{text-align:right}
+summary{font-size:13px;padding:6px 0}
+</style>
+</head>
+<body>
+<div id="tank"></div>
+<main>
+<header><span id="wake">請關閉 Wi-Fi，使用行動網路</span><span><button id="open">統計</button> <button id="full">全螢幕</button></span></header>
+<div id="mid"><div id="used">0.00 MB</div><div id="goal"></div><div id="speed">0.0 Mbps</div></div>
+<div id="msg" role="status"></div>
+<div class="g" id="chips">
+<button data-v="100">100 MB</button><button data-v="500" class="on">500 MB</button><button data-v="1000">1 GB</button>
+<button data-v="5000">5 GB</button><button data-v="10000">10 GB</button><input id="custom" type="number" min="1" inputmode="numeric" placeholder="自訂 MB" aria-label="自訂 MB">
+</div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px">
+<label>每批 MB<input id="batch" type="number" min="0" inputmode="numeric" placeholder="留空＝不分批"></label>
+<label>每批後休息（分鐘）<input id="rest" type="number" min="0" step="0.5" inputmode="decimal" value="1"></label>
+</div>
+<details><summary>下載來源（選填）</summary><input id="url" type="url" placeholder="留空使用 Cloudflare 測速節點" aria-label="下載網址"></details>
+<button id="go">開始消耗</button>
+<button id="reset">停止並歸零</button>
+</main>
+<dialog id="stats">
+<table id="sum"></table>
+<label>每日上限 MB<input id="cap" type="number" min="0" inputmode="numeric" placeholder="留空＝不限制"></label>
+<table id="days"></table>
+<button id="csv">匯出 CSV</button>
+<button id="clear">清除紀錄</button>
+<button id="close">關閉</button>
+</dialog>
+<script>
+const $=id=>document.getElementById(id);
+let target=500e6,total=0,run=false,armed=false,gen=0,fails=0,timer,restT,next,link,lock,prevB=0,prevT=0;
+const ctrls=new Set();
+const fmt=b=>b>=1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(2)+' MB';
+const msg=s=>$('msg').textContent=s;
+const KEY='burner-stats-v1';
+let db={days:{},cap:0},saved=0,wrote=0,canStore=true;
+try{const s=localStorage.getItem(KEY);if(s)db=JSON.parse(s)}catch(e){canStore=false}
+const day=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const today=()=>db.days[day()]||0;
+const capped=()=>db.cap>0&&today()>=db.cap;
+function persist(){if(!canStore)return;try{localStorage.setItem(KEY,JSON.stringify(db));wrote=Date.now()}catch(e){canStore=false}}
+function record(){
+  if(total>saved)db.days[day()]=today()+total-saved;
+  saved=total;
+  if(Date.now()-wrote>1000)persist();
+}
+function showStats(){
+  record();
+  const all=Object.entries(db.days).sort().reverse(), add=a=>a.reduce((s,x)=>s+x[1],0), row=(a,b)=>`<tr><td>${a}</td><td>${fmt(b)}</td></tr>`;
+  $('sum').innerHTML=row('今天',today())+row('本月',add(all.filter(x=>x[0].startsWith(day().slice(0,7)))))+row('累計',add(all));
+  $('days').innerHTML=all.slice(0,30).map(x=>row(x[0],x[1])).join('')||'<tr><td>還沒有紀錄</td></tr>';
+  if(!canStore)$('days').innerHTML+='<tr><td>此開啟方式無法保存紀錄，關閉頁面後會消失</td></tr>';
+}
+function render(){
+  record();
+  $('used').textContent=fmt(total);
+  const p=target?Math.min(1,total/target):0;
+  $('goal').textContent=`目標 ${fmt(target)}，${(p*100).toFixed(1)}%｜今天 ${fmt(today())}`;
+  $('tank').style.height=p*100+'%';
+  $('go').textContent=run?'暫停':armed?`再按一次，消耗 ${fmt(Math.max(0,target-total))}`:total&&total<target?'繼續':'開始消耗';
+  [...$('chips').children,$('url'),$('batch'),$('rest')].forEach(e=>e.disabled=run);
+}
+async function wakeOn(){
+  try{const l=await navigator.wakeLock.request('screen');if(!run)return l.release();lock=l;$('wake').textContent='螢幕常亮中'}
+  catch(e){$('wake').textContent='無法常亮，請關閉自動鎖定'}
+}
+function halt(){
+  record();persist();
+  run=false;armed=false;gen++;ctrls.forEach(c=>c.abort());ctrls.clear();clearInterval(timer);clearInterval(restT);
+  if(lock){lock.release().catch(()=>{});lock=null}
+  $('wake').textContent='螢幕可正常關閉';$('speed').textContent='0.0 Mbps';
+}
+function end(s){halt();msg(s);render()}
+function spawn(){
+  const my=++gen, size=+$('batch').value*1e6;
+  next=size?total+size:Infinity;fails=0;msg('消耗中，請保持本頁在前景');
+  for(let i=0;i<4;i++)worker(my,link);
+}
+function rest(sec,why){
+  gen++;ctrls.forEach(c=>c.abort());ctrls.clear();clearInterval(restT);
+  const until=Date.now()+sec*1000;
+  const show=()=>{
+    const left=Math.ceil((until-Date.now())/1000);
+    if(left<=0){clearInterval(restT);spawn()}
+    else msg(`${why}，${Math.floor(left/60)}:${String(left%60).padStart(2,'0')} 後自動繼續`);
+  };
+  restT=setInterval(show,1000);show();
+}
+async function worker(my,url){
+  while(my===gen){
+    const c=new AbortController();ctrls.add(c);let got=0;
+    try{
+      const u=url||'https://speed.cloudflare.com/__down?bytes=25000000';
+      const r=await fetch(u+(u.includes('?')?'&':'?')+'t='+Date.now()+Math.random(),{signal:c.signal,cache:'no-store'});
+      if(r.status===429)return my===gen&&rest(Math.max(300,+r.headers.get('retry-after')||0),'下載來源要求放慢');
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const rd=r.body.getReader();
+      while(my===gen){
+        const {done,value}=await rd.read();
+        if(done||my!==gen)break;
+        got+=value.byteLength;total+=value.byteLength;fails=0;
+        if(total>=target)return end('已達目標，自動停止');
+        record();if(capped())return end('已達今日上限，自動停止');
+        if(total>=next)return rest(Math.max(0,+$('rest').value||0)*60,'本批完成，休息中');
+      }
+      if(my===gen){if(!got)throw new Error('沒有資料');msg('消耗中，請保持本頁在前景')}
+    }catch(e){
+      if(my!==gen)return;
+      if(++fails>=12)return end(`連線持續失敗（${e.message}），可能被限流，請稍後再試`);
+      msg(`連線失敗（${e.message}），重試中`);
+      await new Promise(ok=>setTimeout(ok,Math.min(5000,fails*500)));
+    }finally{ctrls.delete(c)}
+  }
+}
+function start(){
+  const url=$('url').value.trim().split('#')[0];
+  if(url&&!/^https?:\/\//.test(url))return msg('網址需以 http 或 https 開頭');
+  run=true;armed=false;link=url;prevB=total;prevT=performance.now();
+  timer=setInterval(()=>{
+    const n=performance.now(),dt=(n-prevT)/1000;
+    if(dt>=.5){$('speed').textContent=((total-prevB)*8/1e6/dt).toFixed(1)+' Mbps';prevB=total;prevT=n}
+    render();
+  },200);
+  render();wakeOn();
+  spawn();
+}
+$('go').onclick=()=>{
+  if(run)return end('已暫停');
+  if(!(target>=1e6))return msg('目標至少 1 MB');
+  if(capped())return msg('已達今日上限，可到「統計」調整');
+  if(total>=target){total=0;saved=0}
+  if(!armed){armed=true;msg('確認已關閉 Wi-Fi，流量用掉無法復原');return render()}
+  start();
+};
+function set(v,el){record();target=v;total=0;saved=0;armed=false;[...$('chips').children].forEach(e=>e.classList.toggle('on',e===el));msg('');render()}
+$('chips').onclick=e=>{if(e.target.dataset.v){$('custom').value='';set(e.target.dataset.v*1e6,e.target)}};
+$('custom').oninput=()=>set($('custom').value*1e6,$('custom'));
+$('reset').onclick=()=>{halt();total=0;saved=0;msg('已停止，本次歸零（每日紀錄保留）');render()};
+$('full').onclick=()=>{
+  const d=document.documentElement;
+  if(document.fullscreenElement)document.exitFullscreen();
+  else if(d.requestFullscreen)d.requestFullscreen().catch(()=>msg('無法進入全螢幕'));
+  else msg('Safari 分享鈕 →「加入主畫面」即可全螢幕');
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&run)wakeOn()});
+let clearArmed=false;
+$('cap').value=db.cap?db.cap/1e6:'';
+$('cap').oninput=()=>{db.cap=Math.max(0,+$('cap').value||0)*1e6;persist()};
+$('open').onclick=()=>{clearArmed=false;$('clear').textContent='清除紀錄';showStats();$('stats').showModal()};
+$('close').onclick=()=>$('stats').close();
+$('clear').onclick=()=>{
+  if(!clearArmed){clearArmed=true;$('clear').textContent='再按一次確認清除';return}
+  clearArmed=false;db.days={};saved=total;persist();showStats();$('clear').textContent='清除紀錄';render();
+};
+$('csv').onclick=()=>{
+  record();
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['date,MB\n'+Object.entries(db.days).sort().map(x=>x[0]+','+(x[1]/1e6).toFixed(2)).join('\n')],{type:'text/csv'}));
+  a.download='traffic.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+addEventListener('pagehide',()=>{record();persist()});
+render();
+</script>
+</body>
+</html>
